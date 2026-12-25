@@ -2441,6 +2441,88 @@ TEST(AttentionTest, Attention_Causal_BoolMask_FullyMaskedRow_Zero) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
+// Opset 24 pads an attn_mask that is shorter than total_sequence_length with negative infinity.
+// Q and K are zeros in these tests, so every query attends uniformly to its unmasked keys.
+template <typename T, typename MaskT>
+static void RunShortMaskPerHeadTest(const std::vector<MaskT>& mask) {
+  OpTester test("Attention", 24, onnxruntime::kOnnxDomain);
+  const auto to_t = [](const std::vector<float>& values) {
+    std::vector<T> converted;
+    for (float value : values) converted.push_back(static_cast<T>(value));
+    return converted;
+  };
+
+  // batch=2, heads=2, q_seq=2, kv_seq=3, head_size=1. Every batch, head and query has its own mask row.
+  test.AddInput<T>("Q", {2, 2, 2, 1}, to_t(std::vector<float>(8, 0.0f)));
+  test.AddInput<T>("K", {2, 2, 3, 1}, to_t(std::vector<float>(12, 0.0f)));
+  test.AddInput<T>("V", {2, 2, 3, 1}, to_t({1, 3, 100, 5, 7, 100, 10, 20, 100, 30, 50, 100}));
+  test.AddInput<MaskT>("attn_mask", {2, 2, 2, 2}, mask);
+  // The last query is fully masked, so its output is zero.
+  test.AddOutput<T>("Y", {2, 2, 2, 1}, to_t({2, 1, 7, 5, 15, 20, 30, 0}));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(AttentionTest, Attention_ShortMask_PerHead_CPU) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  const std::vector<float> float_mask = {0, 0, 0, -inf, -inf, 0, 0, -inf, 0, 0, -inf, 0, 0, -inf, -inf, -inf};
+  RunShortMaskPerHeadTest<float, float>(float_mask);
+  RunShortMaskPerHeadTest<MLFloat16, MLFloat16>(ToFloat16(float_mask));
+}
+
+TEST(AttentionTest, Attention_ShortMask_CausalWithPast_CPU) {
+  const std::vector<std::vector<int64_t>> mask_shapes = {{2, 3}, {1, 2, 3}, {1, 1, 2, 3}};
+  for (const auto& mask_shape : mask_shapes) {
+    for (bool is_3d : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "mask rank " << mask_shape.size() << ", 3D inputs " << is_3d);
+      OpTester test("Attention", 24, onnxruntime::kOnnxDomain);
+      test.AddAttribute<int64_t>("is_causal", static_cast<int64_t>(1));
+
+      // batch=1, heads=1, q_seq=2, past_seq=2, kv_seq=2, head_size=1.
+      std::vector<int64_t> shape = {1, 1, 2, 1};
+      if (is_3d) {
+        shape = {1, 2, 1};
+        test.AddAttribute<int64_t>("q_num_heads", static_cast<int64_t>(1));
+        test.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(1));
+      }
+      test.AddInput<float>("Q", shape, {0, 0});
+      test.AddInput<float>("K", shape, {0, 0});
+      test.AddInput<float>("V", shape, {6, 100});
+      test.AddInput<bool>("attn_mask", mask_shape, {true, true, false, true, true, true});
+      test.AddInput<float>("past_key", {1, 1, 2, 1}, {0, 0});
+      test.AddInput<float>("past_value", {1, 1, 2, 1}, {1, 2});
+      // The queries attend to keys {0, 1} and {0, 1, 2}. Key 3 is beyond the mask.
+      test.AddOutput<float>("Y", shape, {1.5f, 3.0f});
+      test.AddOutput<float>("present_key", {1, 1, 4, 1}, {0, 0, 0, 0});
+      test.AddOutput<float>("present_value", {1, 1, 4, 1}, {1, 2, 6, 100});
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+// Opset 23 has no padding rule, and no opset allows a mask that is longer than total_sequence_length.
+TEST(AttentionTest, Attention_RejectsMaskWithWrongTotalSequenceLength_CPU) {
+  for (const auto& [opset, mask_length] : {std::pair<int, int64_t>{23, 2}, std::pair<int, int64_t>{24, 4}}) {
+    SCOPED_TRACE(::testing::Message() << "opset " << opset << ", mask length " << mask_length);
+    OpTester test("Attention", opset, onnxruntime::kOnnxDomain);
+    test.AddInput<float>("Q", {1, 1, 1, 1}, {0});
+    test.AddInput<float>("K", {1, 1, 3, 1}, {0, 0, 0});
+    test.AddInput<float>("V", {1, 1, 3, 1}, {1, 2, 3});
+    test.AddInput<float>("attn_mask", {1, mask_length}, std::vector<float>(static_cast<size_t>(mask_length), 0.0f));
+    test.AddOutput<float>("Y", {1, 1, 1, 1}, {0});
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "inconsistent total_sequence_length", {}, nullptr,
+             &execution_providers);
+  }
+}
+
 // M-1 regression guard (onnx#8068): a row whose additive bias is FINITE but very negative must NOT be
 // treated as fully masked. The old detector used a 0.5x sentinel magnitude threshold; in fp16 the
 // sentinel is MLFloat16::MinValue (-65504), so a finite user bias below 0.5*sentinel (-32752) — e.g.

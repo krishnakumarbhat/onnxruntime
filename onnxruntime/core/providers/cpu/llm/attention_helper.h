@@ -29,7 +29,8 @@ inline Status ComputeOutputShapeForAttention(
     TensorShape& present_key_shape,
     TensorShape& present_value_shape,
     TensorShape& output_qk_shape,
-    bool skip_nonpad_data_validation = false) {
+    bool skip_nonpad_data_validation = false,
+    bool allow_short_attn_mask = false) {
   ORT_ENFORCE(Q != nullptr && K != nullptr && V != nullptr,
               "Q, K, and V inputs must not be null");
   int q_dims = onnxruntime::narrow<int>(Q->Shape().NumDimensions());
@@ -156,12 +157,12 @@ inline Status ComputeOutputShapeForAttention(
   }
 
   ORT_ENFORCE(parameters.q_num_heads % parameters.kv_num_heads == 0, "q_num_heads must be a multiple of kv_num_heads. This is required for grouped/multi-query and multi-headed attention.");
-  // TODO: The ONNX spec allows attn_mask last dim to be shorter than total_sequence_length,
-  // with positions beyond the mask padded with -inf. Currently we enforce exact match.
-  // To support: change == to <=, allocate padded buffer, fill remainder with -inf.
-  // See ONNX spec: 'The last dimension can also be shorter than total_sequence_length
-  // and will be padded to total_sequence_length with negative infinity.'
-  ORT_ENFORCE(attn_mask == nullptr || attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 1] == parameters.total_sequence_length,
+  // Opset 24+ allows attn_mask to be shorter than total_sequence_length; the missing keys are masked out.
+  // TODO: Only the CPU kernel pads the mask. The CUDA kernel still needs an exact match (#28351).
+  ORT_ENFORCE(attn_mask == nullptr ||
+                  attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 1] == parameters.total_sequence_length ||
+                  (allow_short_attn_mask &&
+                   attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 1] < parameters.total_sequence_length),
               "inconsistent total_sequence_length (between attn_mask and past_key and past_value)");
   ORT_ENFORCE(attn_mask == nullptr ||
                   attn_mask->Shape().NumDimensions() < 3 ||

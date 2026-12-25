@@ -97,6 +97,7 @@ class Attention final : public AttentionBase<T> {
 
  protected:
   bool is_causal_;
+  bool allow_short_attn_mask_;
   int kv_num_heads_;
   int q_num_heads_;
   attention_helper::QKMatMulOutputMode qk_matmul_output_mode_;

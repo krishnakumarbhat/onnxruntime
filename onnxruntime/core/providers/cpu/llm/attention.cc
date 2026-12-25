@@ -212,6 +212,7 @@ inline void AttentionGemm(CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB,
 template <typename T>
 Attention<T>::Attention(const OpKernelInfo& info) : AttentionBase<T>(info) {
   is_causal_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("is_causal", 0)) == 1;
+  allow_short_attn_mask_ = info.node().SinceVersion() >= 24;
   // kv_num_heads, q_num_head are mandatory for 3D inputs but not used for 4D inputs.
   // The dimension is not yet known. If not specified, the inputs is assumed to be 4D.
   kv_num_heads_ = narrow<int>(info.GetAttrOrDefault<int64_t>("kv_num_heads", 0));
@@ -269,7 +270,9 @@ Status Attention<T>::Compute(OpKernelContext* context) const {
                   y_shape,
                   present_key_shape,
                   present_value_shape,
-                  output_qk_shape)
+                  output_qk_shape,
+                  /*skip_nonpad_data_validation=*/false,
+                  allow_short_attn_mask_)
                   .IsOK(),
               "Output shapes for Attention could not be computed.");
 
@@ -377,12 +380,27 @@ void AttentionBase<T>::ComputeAttentionProbs(T* attention_probs,                
     }
   } else {
     const bool is_bool_mask = mask_index->IsDataType<bool>();
-    const bool need_copy = is_bool_mask || shared_causal_overlay;  // copy if we must convert or overlay causal pattern
+    const size_t mask_length = narrow<size_t>(mask_index->Shape()[mask_index->Shape().NumDimensions() - 1]);
+    const size_t total_length = static_cast<size_t>(parameters.total_sequence_length);
+    const bool pad_mask = mask_length < total_length;
+    // copy if we must convert, pad or overlay causal pattern
+    const bool need_copy = is_bool_mask || shared_causal_overlay || pad_mask;
     if (need_copy) {
-      size_t mask_bytes = SafeInt<size_t>(mask_index->Shape().Size()) * sizeof(T);
+      const size_t mask_rows = SafeInt<size_t>(mask_batch_size) * mask_num_heads * parameters.q_sequence_length;
+      size_t mask_bytes = SafeInt<size_t>(mask_rows) * total_length * sizeof(T);
       mask_data = static_cast<T*>(allocator->Alloc(mask_bytes));
       delete_mask_data = true;
-      if (is_bool_mask) {
+      if (pad_mask) {
+        for (size_t row = 0; row < mask_rows; ++row) {
+          T* dst = mask_data + row * total_length;
+          if (is_bool_mask) {
+            make_copy(dst, mask_index->Data<bool>() + row * mask_length, mask_length);
+          } else {
+            make_copy(dst, mask_index->Data<T>() + row * mask_length, mask_length);
+          }
+          std::fill(dst + mask_length, dst + total_length, mask_filter_value<T>());
+        }
+      } else if (is_bool_mask) {
         make_copy(mask_data, mask_index->Data<bool>(), SafeInt<size_t>(mask_index->Shape().Size()));
       } else {
         make_copy(mask_data, mask_index->Data<T>(), SafeInt<size_t>(mask_index->Shape().Size()));
